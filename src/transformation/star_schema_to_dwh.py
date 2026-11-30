@@ -1,7 +1,5 @@
 from datetime import datetime, timezone
-from pathlib import Path
 
-import psycopg2
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
@@ -10,24 +8,8 @@ MINIO_ENDPOINT = "http://localhost:9000"
 MINIO_ACCESS_KEY = "minioadmin"
 MINIO_SECRET_KEY = "minioadmin"
 
-PG_URL = "jdbc:postgresql://localhost:5432/ecommerce_dq"
-PG_PROPS = {"user": "admin", "password": "admin", "driver": "org.postgresql.Driver"}
-
-DDL_PATH = Path(__file__).resolve().parents[2] / "sql" / "dwh_ddl.sql"
-
 NO_PAYMENT = "NO_PAYMENT"
 CITIES = ["Cairo", "Alexandria", "Giza", "Mansoura", "Tanta", "Zagazig"]
-
-
-def run_ddl():
-    conn = psycopg2.connect(
-        host="localhost", port=5432, dbname="ecommerce_dq", user="admin", password="admin"
-    )
-    conn.autocommit = True
-    with conn.cursor() as cur:
-        cur.execute(DDL_PATH.read_text(encoding="utf-8"))
-    conn.close()
-    print("[dwh] schema recreated from", DDL_PATH)
 
 
 def create_spark_session() -> SparkSession:
@@ -38,8 +20,7 @@ def create_spark_session() -> SparkSession:
         .config(
             "spark.jars.packages",
             "org.apache.hadoop:hadoop-aws:3.3.4,"
-            "com.amazonaws:aws-java-sdk-bundle:1.12.262,"
-            "org.postgresql:postgresql:42.7.3",
+            "com.amazonaws:aws-java-sdk-bundle:1.12.262",
         )
         .config("spark.hadoop.fs.s3a.endpoint", MINIO_ENDPOINT)
         .config("spark.hadoop.fs.s3a.access.key", MINIO_ACCESS_KEY)
@@ -55,7 +36,6 @@ def create_spark_session() -> SparkSession:
 
 
 def build_dim_customer(orders: DataFrame) -> DataFrame:
-    # المصدر مفيهوش name/email/city، فبنولّدهم بشكل ثابت من customer_id (بيانات تجريبية)
     return (
         orders.select("customer_id").where(F.col("customer_id").isNotNull()).distinct()
         .withColumn("num", F.regexp_extract("customer_id", r"(\d+)$", 1))
@@ -116,29 +96,24 @@ def build_dim_date(orders: DataFrame) -> DataFrame:
     )
 
 
-def save(df: DataFrame, name: str):
-    df.cache()
-    df.write.mode("overwrite").parquet(f"s3a://gold/{name}/")
-    df.write.mode("append").jdbc(PG_URL, f"dwh.{name}", properties=PG_PROPS)
-    print(f"[dwh] {name}: {df.count()} rows")
+def save(df: DataFrame, name: str, ingestion_date: str):
+    output_path = f"s3a://gold/{name}/ingestion_date={ingestion_date}/"
+    df.write.mode("overwrite").parquet(output_path)
+    print(f"[gold] {name}: {df.count()} rows -> {output_path}")
 
 
 def main():
     ingestion_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-    run_ddl()
     spark = create_spark_session()
 
-    orders = spark.read.parquet(f"s3a://silver/orders/ingestion_date={ingestion_date}/")
+    orders = spark.read.parquet(f"s3a://silver/orders/ingestion_date={ingestion_date}/").dropDuplicates(["order_id"])
     payments = spark.read.parquet(f"s3a://silver/payments/ingestion_date={ingestion_date}/")
 
-    # ---------- Dimensions ----------
     dim_customer = build_dim_customer(orders)
     dim_order_status = build_dim_order_status(orders)
     dim_payment = build_dim_payment(spark, payments)
     dim_date = build_dim_date(orders)
 
-    # ---------- دفعة واحدة لكل أوردر (الأحدث) ----------
     w = Window.partitionBy("order_id").orderBy(
         F.col("payment_date").desc_nulls_last(), F.col("payment_id")
     )
@@ -153,7 +128,6 @@ def main():
         )
     )
 
-    # ---------- Fact Orders ----------
     fact_orders = (
         orders
         .withColumnRenamed("status", "order_status")
@@ -177,7 +151,6 @@ def main():
         )
     )
 
-    # ---------- Load: الـ dims الأول وبعدين الـ fact ----------
     for name, df in [
         ("dim_customer", dim_customer),
         ("dim_order_status", dim_order_status),
@@ -185,7 +158,7 @@ def main():
         ("dim_date", dim_date),
         ("fact_orders", fact_orders),
     ]:
-        save(df, name)
+        save(df, name, ingestion_date)
 
     spark.stop()
 
