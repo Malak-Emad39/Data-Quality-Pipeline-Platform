@@ -8,9 +8,6 @@ MINIO_ENDPOINT = "http://localhost:9000"
 MINIO_ACCESS_KEY = "minioadmin"
 MINIO_SECRET_KEY = "minioadmin"
 
-PG_URL = "jdbc:postgresql://localhost:5432/ecommerce_dq"
-PG_PROPS = {"user": "admin", "password": "admin", "driver": "org.postgresql.Driver"}
-
 NO_PAYMENT = "NO_PAYMENT"
 PAID_STATUSES = ["PAID", "SHIPPED", "DELIVERED"]
 
@@ -23,8 +20,7 @@ def create_spark_session() -> SparkSession:
         .config(
             "spark.jars.packages",
             "org.apache.hadoop:hadoop-aws:3.3.4,"
-            "com.amazonaws:aws-java-sdk-bundle:1.12.262,"
-            "org.postgresql:postgresql:42.7.3",
+            "com.amazonaws:aws-java-sdk-bundle:1.12.262",
         )
         .config("spark.hadoop.fs.s3a.endpoint", MINIO_ENDPOINT)
         .config("spark.hadoop.fs.s3a.access.key", MINIO_ACCESS_KEY)
@@ -39,13 +35,10 @@ def create_spark_session() -> SparkSession:
     return spark
 
 
-# ---------------------------------------------------------------
-# 1) كشف التناقض المالي ومطابقة الطلبات مع المدفوعات
-# ---------------------------------------------------------------
 def build_reconciliation_issues(spark: SparkSession, batch_date: str) -> DataFrame:
-    fact_orders = spark.read.parquet("s3a://gold/fact_orders/")
-    dim_order_status = spark.read.parquet("s3a://gold/dim_order_status/")
-    dim_payment = spark.read.parquet("s3a://gold/dim_payment/")
+    fact_orders = spark.read.parquet(f"s3a://gold/fact_orders/ingestion_date={batch_date}/")
+    dim_order_status = spark.read.parquet(f"s3a://gold/dim_order_status/ingestion_date={batch_date}/")
+    dim_payment = spark.read.parquet(f"s3a://gold/dim_payment/ingestion_date={batch_date}/")
 
     df = (
         fact_orders
@@ -92,14 +85,10 @@ def build_reconciliation_issues(spark: SparkSession, batch_date: str) -> DataFra
     )
 
 
-# ---------------------------------------------------------------
-# 2) تحليل أداء الدفع والمبيعات الضائعة
-# ---------------------------------------------------------------
 def build_payment_performance(spark: SparkSession, batch_date: str) -> DataFrame:
-    fact_orders = spark.read.parquet("s3a://gold/fact_orders/")
-    dim_payment = spark.read.parquet("s3a://gold/dim_payment/")
+    fact_orders = spark.read.parquet(f"s3a://gold/fact_orders/ingestion_date={batch_date}/")
+    dim_payment = spark.read.parquet(f"s3a://gold/dim_payment/ingestion_date={batch_date}/")
 
-    # الأوردرات اللي ليها دفعة بس (نستبعد NO_PAYMENT عشان يبقى 4 صفوف: طرق الدفع الأربعة)
     df = (
         fact_orders.join(dim_payment, "payment_id")
         .where(F.col("payment_method") != NO_PAYMENT)
@@ -130,9 +119,6 @@ def build_payment_performance(spark: SparkSession, batch_date: str) -> DataFrame
     )
 
 
-# ---------------------------------------------------------------
-# 3) حوكمة جودة البيانات والأثر المالي للسجلات المرفوضة
-# ---------------------------------------------------------------
 def build_dq_governance(spark: SparkSession, batch_date: str) -> DataFrame:
     base = f"ingestion_date={batch_date}/"
     entities = [
@@ -183,20 +169,19 @@ def build_dq_governance(spark: SparkSession, batch_date: str) -> DataFrame:
     return result.withColumn("reason_rank", F.row_number().over(w))
 
 
-def save_report(df: DataFrame, name: str):
-    df.cache()
-    df.write.mode("overwrite").parquet(f"s3a://gold/{name}/")
-    df.write.mode("overwrite").jdbc(PG_URL, f"reporting.{name}", properties=PG_PROPS)
-    print(f"[report] {name}: {df.count()} rows")
+def save_report(df: DataFrame, name: str, batch_date: str):
+    output_path = f"s3a://gold/{name}/ingestion_date={batch_date}/"
+    df.write.mode("overwrite").parquet(output_path)
+    print(f"[report] {name}: {df.count()} rows -> {output_path}")
 
 
 def main():
     batch_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     spark = create_spark_session()
 
-    save_report(build_reconciliation_issues(spark, batch_date), "agg_reconciliation_issues")
-    save_report(build_payment_performance(spark, batch_date), "agg_payment_performance")
-    save_report(build_dq_governance(spark, batch_date), "agg_dq_governance")
+    save_report(build_reconciliation_issues(spark, batch_date), "agg_reconciliation_issues", batch_date)
+    save_report(build_payment_performance(spark, batch_date), "agg_payment_performance", batch_date)
+    save_report(build_dq_governance(spark, batch_date), "agg_dq_governance", batch_date)
 
     spark.stop()
 
